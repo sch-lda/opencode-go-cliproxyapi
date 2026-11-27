@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +58,11 @@ type Manager struct {
 	// when no loop is running.
 	stop chan struct{}
 	done chan struct{}
+
+	// The lifecycle reads and writes these after the old loop exits and
+	// before the new loop starts. Between lifecycles only the ticker uses them.
+	lastUnsupportedModels string
+	lastCatalogWarnings   string
 }
 
 // NewManager returns a dispatcher whose outbound traffic flows through bridge.
@@ -302,6 +308,9 @@ func (m *Manager) handleLifecycle(request []byte) ([]byte, error) {
 	if oldDone := m.closeStop(); oldDone != nil {
 		<-oldDone
 	}
+	if refreshErr == nil {
+		m.logCatalogDiagnostics(mgr)
+	}
 
 	m.mu.Lock()
 	m.cfg = cfg
@@ -449,6 +458,8 @@ func (m *Manager) handleShutdown() ([]byte, error) {
 	if oldDone != nil {
 		<-oldDone
 	}
+	m.lastUnsupportedModels = ""
+	m.lastCatalogWarnings = ""
 	if m.bridge != nil && !m.bridge.WaitForInFlight(shutdownDrainTimeout) {
 		// Non-Windows unload during this residual window can crash the
 		// host; the warn makes the stall visible without blocking forever.
@@ -493,7 +504,9 @@ func (m *Manager) startRefreshLoop(cfg config.Config, mgr *catalog.Manager, inte
 							_ = m.bridge.Log("error", "catalog refresh panicked", nil)
 						}
 					}()
-					refreshOnce(stopCtx, mgr, m.bridge, cfg.RequestTimeout, cfg)
+					if refreshOnce(stopCtx, mgr, m.bridge, cfg.RequestTimeout, cfg) == nil {
+						m.logCatalogDiagnostics(mgr)
+					}
 				}()
 			}
 		}
@@ -535,23 +548,38 @@ func refreshOnce(parent context.Context, mgr *catalog.Manager, bridge *HostBridg
 		}
 		return err
 	}
-	// FR-010: surface normalization diagnostics with the post-refresh log.
-	warnings := mgr.Warnings()
-	if uns := mgr.Unsupported(); len(uns) > 0 {
-		parts := make([]string, len(uns))
-		for i, u := range uns {
-			parts[i] = fmt.Sprintf("%q: %s", u.UpstreamID, u.Reason)
-		}
-		fields := map[string]any{"models": strings.Join(parts, ", ")}
-		if len(warnings) > 0 {
-			fields["warnings"] = strings.Join(warnings, "; ")
-		}
-		_ = bridge.Log("warn", "unsupported models excluded from routable catalog", fields)
-	} else if len(warnings) > 0 {
-		_ = bridge.Log("warn", "catalog normalization warnings",
-			map[string]any{"warnings": strings.Join(warnings, "; ")})
-	}
 	return nil
+}
+
+// logCatalogDiagnostics reports changes to the last successful catalog, even
+// when CPA's formatter drops custom log fields.
+func (m *Manager) logCatalogDiagnostics(mgr *catalog.Manager) {
+	if m.bridge == nil {
+		return
+	}
+	unsupported := mgr.Unsupported()
+	models := make([]string, 0, len(unsupported))
+	for _, model := range unsupported {
+		models = append(models, fmt.Sprintf("%q: %s", model.UpstreamID, model.Reason))
+	}
+	sort.Strings(models)
+	modelDetails := strings.Join(models, ", ")
+	warnings := mgr.Warnings()
+	sort.Strings(warnings)
+	warningDetails := strings.Join(warnings, "; ")
+
+	if modelDetails != "" && modelDetails != m.lastUnsupportedModels {
+		fields := map[string]any{"models": modelDetails}
+		if warningDetails != "" {
+			fields["warnings"] = warningDetails
+		}
+		_ = m.bridge.Log("warn", "unsupported models excluded from routable catalog: "+modelDetails, fields)
+	} else if warningDetails != "" && warningDetails != m.lastCatalogWarnings {
+		_ = m.bridge.Log("warn", "catalog normalization warnings",
+			map[string]any{"warnings": warningDetails})
+	}
+	m.lastUnsupportedModels = modelDetails
+	m.lastCatalogWarnings = warningDetails
 }
 
 func okEnvelope(result any) []byte {

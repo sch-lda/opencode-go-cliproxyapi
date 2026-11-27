@@ -111,26 +111,35 @@ func TestRefreshUsesFirstConfiguredKey(t *testing.T) {
 	}
 }
 
-// TestRefreshUnsupportedLogQuotesNewlineIDs pins F2: a catalog entry whose
-// upstream ID carries control characters must reach the host.log "models"
-// field quoted (%q), so no raw newline can forge log lines (CWE-117).
-func TestRefreshUnsupportedLogQuotesNewlineIDs(t *testing.T) {
+func TestRefreshUnsupportedLogReportsChangesAndQuotesIDs(t *testing.T) {
 	const evilID = "evil\n2027-01-01 ERROR forged host.log line"
 	cfg, err := config.Load([]byte("api-keys:\n  - value: sk-refresh-evil-key\n" +
 		"catalog-url: https://catalog.test/models\n"))
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	rec := &authRecorder{body: []byte(`{"data":[{"id":"evil\n2027-01-01 ERROR forged host.log line"}]}`)}
+	rec := &authRecorder{}
 	bridge := NewHostBridge(rec.call)
 	mgr := catalog.New(cfg, bridge)
-	if err := refreshOnce(context.Background(), mgr, bridge, time.Second, cfg); err != nil {
-		t.Fatalf("refreshOnce: %v", err)
+	dispatcher := NewManager(bridge)
+	refresh := func(body string, wantLogs int) {
+		t.Helper()
+		rec.body = []byte(body)
+		if err := refreshOnce(context.Background(), mgr, bridge, time.Second, cfg); err != nil {
+			t.Fatalf("refreshOnce: %v", err)
+		}
+		dispatcher.logCatalogDiagnostics(mgr)
+		if got := len(rec.logCalls()); got != wantLogs {
+			t.Fatalf("host.log calls = %d, want %d for %s", got, wantLogs, body)
+		}
 	}
+	refresh(`{"data":[{"id":"unknown-z"},{"id":"evil\n2027-01-01 ERROR forged host.log line"}]}`, 1)
+	refresh(`{"data":[{"id":"evil\n2027-01-01 ERROR forged host.log line"},{"id":"unknown-z"}]}`, 1)
+	refresh(`{"data":[{"id":"unknown-z"}]}`, 2)
+	refresh(`{"data":[{"id":"gpt-5.6-luna"}]}`, 2)
+	refresh(`{"data":[{"id":"unknown-z"}]}`, 3)
+
 	logCalls := rec.logCalls()
-	if len(logCalls) != 1 {
-		t.Fatalf("host.log calls = %d, want exactly one unsupported-models warn", len(logCalls))
-	}
 	var req struct {
 		Level   string         `json:"level"`
 		Message string         `json:"message"`
@@ -139,14 +148,14 @@ func TestRefreshUnsupportedLogQuotesNewlineIDs(t *testing.T) {
 	if err := json.Unmarshal(logCalls[0], &req); err != nil {
 		t.Fatalf("decode host.log payload: %v", err)
 	}
-	if req.Message != "unsupported models excluded from routable catalog" {
+	if req.Level != "warn" || !strings.HasPrefix(req.Message, "unsupported models excluded from routable catalog: ") {
 		t.Fatalf("unexpected log message: %q", req.Message)
 	}
 	modelsField, _ := req.Fields["models"].(string)
-	if strings.ContainsRune(modelsField, '\n') {
-		t.Fatalf("models log field contains raw newline (log injection): %q", modelsField)
+	if strings.ContainsRune(req.Message, '\n') || strings.ContainsRune(modelsField, '\n') {
+		t.Fatalf("catalog warning contains a raw newline: %q; %q", req.Message, modelsField)
 	}
-	if want := fmt.Sprintf("%q: ", evilID); !strings.Contains(modelsField, want) {
-		t.Fatalf("models field must quote the upstream ID; got %q, want prefix %q", modelsField, want)
+	if want := fmt.Sprintf("%q: no route determined", evilID); !strings.Contains(req.Message, want) || !strings.Contains(modelsField, want) {
+		t.Fatalf("warning must show the quoted model ID and its reason; got %q, want %q", req.Message, want)
 	}
 }
