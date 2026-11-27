@@ -16,6 +16,7 @@ import (
 // Defaults (spec 04 §2/§4).
 const (
 	DefaultBaseURL          = "https://opencode.ai/zen/go/v1"
+	DefaultCatalogURL       = "https://opencode.ai/inference/go/v1/models"
 	DefaultModelPrefix      = "opencode-go"
 	DefaultRefreshInterval  = 15 * time.Minute
 	DefaultRequestTimeout   = 5 * time.Minute
@@ -41,6 +42,8 @@ type Protocols struct {
 	ChatCompletions bool
 	Messages        bool
 	Responses       bool
+	GenerateContent bool
+	Interactions    bool
 }
 
 type RouteOverride struct {
@@ -96,10 +99,13 @@ type rawProtocols struct {
 	ChatCompletions *bool `yaml:"chat-completions"`
 	Messages        *bool `yaml:"messages"`
 	Responses       *bool `yaml:"responses"`
+	GenerateContent *bool `yaml:"generate-content"`
+	Interactions    *bool `yaml:"interactions"`
 }
 
 var (
-	validProtocols = map[string]bool{"chat-completions": true, "messages": true, "responses": true}
+	validProtocols = map[string]bool{"chat-completions": true, "messages": true, "responses": true,
+		"generate-content": true, "interactions": true}
 )
 
 // Load decodes YAML, expands ${VAR} references in api-key values only,
@@ -144,6 +150,8 @@ func Load(yamlBytes []byte) (Config, error) {
 			ChatCompletions: orDefault(raw.Protocols.ChatCompletions, true),
 			Messages:        orDefault(raw.Protocols.Messages, true),
 			Responses:       orDefault(raw.Protocols.Responses, true),
+			GenerateContent: orDefault(raw.Protocols.GenerateContent, true),
+			Interactions:    orDefault(raw.Protocols.Interactions, true),
 		},
 		RouteOverrides:   raw.RouteOverrides,
 		AllowHTTP:        raw.AllowHTTP,
@@ -154,6 +162,8 @@ func Load(yamlBytes []byte) (Config, error) {
 		// Mirror the derived-default trim so an explicit trailing-slash
 		// catalog-url cannot double up separators downstream.
 		c.CatalogURL = strings.TrimRight(*raw.CatalogURL, "/")
+	} else if raw.BaseURL == nil {
+		c.CatalogURL = DefaultCatalogURL
 	} else {
 		c.CatalogURL = strings.TrimRight(c.BaseURL, "/") + "/models"
 	}

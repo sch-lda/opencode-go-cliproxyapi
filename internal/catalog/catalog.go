@@ -2,9 +2,8 @@
 // normalizes metadata, assigns routes, and serves the last good snapshot
 // (FR-002, FR-003, FR-004, FR-010).
 //
-// Route resolution priority follows arch spec §5: user route override >
-// built-in compatibility table > unsupported (excluded from the routable set,
-// kept in diagnostics).
+// Explicit overrides take precedence over advertised inference routes.
+// Catalogs without protocol metadata can still use the legacy prefix table.
 //
 // No scheduling lives here; M3 wires the refresh cadence.
 package catalog
@@ -37,6 +36,8 @@ const (
 	RouteChatCompletions Route = "chat-completions"
 	RouteMessages        Route = "messages"
 	RouteResponses       Route = "responses"
+	RouteGenerateContent Route = "generate-content"
+	RouteInteractions    Route = "interactions"
 )
 
 // EndpointPath returns the upstream endpoint path for the route (FR-004).
@@ -45,6 +46,8 @@ var routeEndpoints = map[Route]string{
 	RouteChatCompletions: "/v1/chat/completions",
 	RouteMessages:        "/v1/messages",
 	RouteResponses:       "/v1/responses",
+	RouteInteractions:    "/v1/interactions",
+	RouteGenerateContent: "/v1/models",
 }
 
 // EndpointPath returns the route's upstream endpoint path, or "" for
@@ -67,6 +70,9 @@ type ModelRecord struct {
 	DisplayName  string
 	Protocol     Route
 	EndpointPath string
+	UpstreamBase string
+	options      map[Route]string
+	officialChat bool
 	ContextLimit int64
 	OutputLimit  int64
 	InputModes   []string
@@ -87,21 +93,21 @@ type HostClient interface {
 	Do(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
 }
 
-// rawModel tolerantly decodes one catalog entry; unknown fields —
-// including protocol/endpoint fields the catalog does not provide and
-// reasoning/tool_calling flags the plugin does not act on — are ignored via
-// json tags. Modality metadata accepts both flat spellings and the current
-// native nested limit/modalities objects (see nativeMetadata).
+// rawModel accepts both legacy and current OpenCode Go catalog entries.
 type rawModel struct {
-	ID               string       `json:"id"`
-	DisplayName      string       `json:"display_name"`
-	ContextLength    int64        `json:"context_length"`
-	MaxOutputTokens  int64        `json:"max_output_tokens"`
-	InputModes       []string     `json:"input_modes"`
-	OutputModes      []string     `json:"output_modes"`
-	InputModalities  []string     `json:"input_modalities"`
-	OutputModalities []string     `json:"output_modalities"`
-	Thinking         *rawThinking `json:"thinking"`
+	ID               string          `json:"id"`
+	DisplayName      string          `json:"display_name"`
+	Name             string          `json:"name"`
+	Type             string          `json:"type"`
+	RecommendedAPI   Route           `json:"recommended_api"`
+	API              json.RawMessage `json:"api"`
+	ContextLength    int64           `json:"context_length"`
+	MaxOutputTokens  int64           `json:"max_output_tokens"`
+	InputModes       []string        `json:"input_modes"`
+	OutputModes      []string        `json:"output_modes"`
+	InputModalities  []string        `json:"input_modalities"`
+	OutputModalities []string        `json:"output_modalities"`
+	Thinking         *rawThinking    `json:"thinking"`
 	// Current OpenCode Go metadata nests limits and modalities. Kept raw so
 	// one malformed object is diagnosed instead of failing the catalog.
 	Limit      json.RawMessage `json:"limit"`
@@ -200,9 +206,11 @@ func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 		Method: http.MethodGet,
 		URL:    m.cfg.CatalogURL,
 		Headers: http.Header{
-			"Authorization": []string{"Bearer " + apiKey},
-			"Accept":        []string{"application/json"},
+			"Accept": []string{"application/json"},
 		},
+	}
+	if m.cfg.CatalogURL != config.DefaultCatalogURL {
+		req.Headers.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := m.client.Do(ctx, req)
 	if err != nil {
@@ -269,15 +277,18 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 			continue
 		}
 		seen[e.ID] = true
-		route, endpoint, ok, warn := m.resolve(e)
+		if e.Type != "" && e.Type != "chat" {
+			continue
+		}
+		route, endpoint, options, officialChat, warn := m.resolve(e)
 		if warn != "" {
 			warns = append(warns, warn)
 		}
-		if !ok {
+		if route == "" {
 			unsup = append(unsup, UnsupportedModel{UpstreamID: e.ID, Reason: "no route determined"})
 			continue
 		}
-		if !m.protocolEnabled(route) {
+		if !ProtocolEnabled(m.cfg.Protocols, route) {
 			// Flags apply at snapshot build; a stale snapshot kept per
 			// FR-002 reflects the flags it was built with until the next
 			// successful refresh.
@@ -287,7 +298,11 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 			})
 			continue
 		}
-		if endpoint != "" && endpointEscapesBase(m.cfg.BaseURL, endpoint) {
+		base := m.cfg.BaseURL
+		if options[route] != "" {
+			base = options[route]
+		}
+		if endpoint != "" && endpointEscapesBase(base, endpoint) {
 			// The joined URL must stay on the configured upstream
 			// authority. Override endpoints flow through here, so they
 			// cannot rewrite the URL host — e.g. "/v1@evil.com/x"
@@ -307,6 +322,9 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 		warns = append(warns, metaWarns...)
 		display := e.DisplayName
 		if display == "" {
+			display = e.Name
+		}
+		if display == "" {
 			display = e.ID
 		}
 		rec := ModelRecord{
@@ -315,6 +333,9 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 			DisplayName:  display,
 			Protocol:     route,
 			EndpointPath: endpoint,
+			UpstreamBase: base,
+			options:      options,
+			officialChat: officialChat,
 			ContextLimit: meta.contextLimit,
 			OutputLimit:  meta.outputLimit,
 			InputModes:   meta.inputModes,
@@ -352,35 +373,44 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 
 // protocolEnabled reports whether the resolved route's protocol flag is on
 // (spec 04 §4); flags default to true.
-func (m *Manager) protocolEnabled(r Route) bool {
+func ProtocolEnabled(protocols config.Protocols, r Route) bool {
 	switch r {
 	case RouteChatCompletions:
-		return m.cfg.Protocols.ChatCompletions
+		return protocols.ChatCompletions
 	case RouteMessages:
-		return m.cfg.Protocols.Messages
+		return protocols.Messages
 	case RouteResponses:
-		return m.cfg.Protocols.Responses
+		return protocols.Responses
+	case RouteGenerateContent:
+		return protocols.GenerateContent
+	case RouteInteractions:
+		return protocols.Interactions
 	}
 	return true
 }
 
-// resolve applies route priority strictly: user override, compatibility
-// table (family prefix), none (arch §5).
-func (m *Manager) resolve(e rawModel) (Route, string, bool, string) {
+func (m *Manager) resolve(e rawModel) (Route, string, map[Route]string, bool, string) {
 	if o, ok := m.cfg.RouteOverrides[e.ID]; ok {
 		// Spec 04 §5: an override MUST be visible in diagnostics. Load
 		// validation (spec 04 §6) guarantees a known protocol, so the
 		// map lookup above is the only decision point here.
-		return Route(o.Protocol), o.Endpoint, true, fmt.Sprintf(
+		return Route(o.Protocol), o.Endpoint, nil, false, fmt.Sprintf(
 			"model %q routed via user override (%s %s)", e.ID, o.Protocol, o.Endpoint)
+	}
+	if options, advertised := inferenceOptions(e, m.cfg.BaseURL); advertised {
+		route := e.RecommendedAPI
+		if !ProtocolEnabled(m.cfg.Protocols, route) || options[route] == "" {
+			route = firstEnabledRoute(options, m.cfg.Protocols)
+		}
+		return route, "", options, e.Type == "chat" && m.cfg.BaseURL == config.DefaultBaseURL, ""
 	}
 	id := strings.ToLower(e.ID)
 	for _, p := range prefixRoutes {
 		if strings.HasPrefix(id, p.prefix) {
-			return p.route, "", true, ""
+			return p.route, "", nil, false, ""
 		}
 	}
-	return "", "", false, ""
+	return "", "", nil, false, ""
 }
 
 // JoinUpstreamURL joins the configured base-url onto an endpoint path and

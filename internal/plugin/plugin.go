@@ -249,7 +249,7 @@ func pluginConfigFields() []pluginapi.ConfigField {
 }
 
 func registrationEnvelope() []byte {
-	formats := []string{"openai", "claude", "openai-response"}
+	formats := []string{"openai", "claude", "openai-response", "gemini", "interactions"}
 	return okEnvelope(registrationResult{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
@@ -528,17 +528,14 @@ func (m *Manager) closeStop() chan struct{} {
 	return done
 }
 
-// refreshOnce runs one bounded catalog refresh. Catalog refresh is not a client
-// request, so the fallback uses the first configured key only and has no client
-// selection, rotation, cooldown, or retry state. parent bounds-and-cancels
-// the attempt: the lifecycle path passes context.Background() plus
+// refreshOnce runs one bounded catalog refresh. Custom catalogs use the
+// first configured key without client key selection or rotation. The lifecycle
+// path uses context.Background() plus
 // registerRefreshTimeout; ticker ticks pass the loop's stop-derived context
 // plus the full request-timeout, so close(stop) aborts an in-flight tick
 // (F4). On failure it logs a warn via host.log — error text is a redacted
 // category label from the catalog package, never key material (FR-011).
 func refreshOnce(parent context.Context, mgr *catalog.Manager, bridge *HostBridge, timeout time.Duration, cfg config.Config) error {
-	// Fallback: configured materialization input is catalog-only; CPA client
-	// authentication remains owned by its AuthProvider and CPA.
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	err := mgr.Refresh(ctx, cfg.APIKeys[0].Value)

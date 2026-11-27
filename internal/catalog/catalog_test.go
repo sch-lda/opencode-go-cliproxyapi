@@ -710,8 +710,7 @@ func TestProtocolFlagsAllOnKeepsEverything(t *testing.T) {
 }
 
 func TestProtocolEnabledUnknownRouteDefaultsTrue(t *testing.T) {
-	m := newManager(testCfg(), &fakeClient{})
-	if !m.protocolEnabled(Route("bogus")) {
+	if !ProtocolEnabled(testCfg().Protocols, Route("bogus")) {
 		t.Fatal("unknown routes must default to enabled")
 	}
 }

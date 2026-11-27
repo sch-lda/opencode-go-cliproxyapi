@@ -448,13 +448,12 @@ func TestRegisterSuccessPublishesModels(t *testing.T) {
 	if wire["method"] != http.MethodGet {
 		t.Fatalf("bridged method = %v, want GET", wire["method"])
 	}
-	if wire["url"] != "https://opencode.ai/zen/go/v1/models" {
+	if wire["url"] != config.DefaultCatalogURL {
 		t.Fatalf("bridged url = %v", wire["url"])
 	}
 	headers := wire["headers"].(map[string]any)
-	auth := headers["Authorization"].([]any)[0].(string)
-	if auth != "Bearer "+testKey {
-		t.Fatalf("bridged Authorization = %q", auth)
+	if _, exists := headers["Authorization"]; exists {
+		t.Fatal("public catalog request must not send the API key")
 	}
 
 	var static pluginapi.ModelResponse
@@ -759,10 +758,10 @@ func TestRefreshFailureStillRegistersAndWarnsWithoutSecrets(t *testing.T) {
 	}
 }
 
-func TestRegisterRefreshesWithConfiguredBearer(t *testing.T) {
+func TestRegisterRefreshesCustomCatalogWithConfiguredBearer(t *testing.T) {
 	m, f := newTestManager(catalogResponder(true, testCatalogJSON))
 	t.Cleanup(func() { _, _ = m.HandleCall("plugin.shutdown", nil) })
-	resp, err := m.HandleCall("plugin.register", lifecycleRequestBody(dummyKeyYAML))
+	resp, err := m.HandleCall("plugin.register", lifecycleRequestBody(dummyKeyYAML+"catalog-url: https://catalog.test/models\n"))
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -1133,7 +1132,7 @@ func TestShutdownAbortsInFlightTickRefresh(t *testing.T) {
 // failure and the next success, and background ticks fetch the NEW
 // catalog-url instead of the old one forever.
 func TestReconfigureFailedRefreshSeedsCarryoverThenFetchesNewURL(t *testing.T) {
-	oldURL := "https://opencode.ai/zen/go/v1/models"
+	oldURL := config.DefaultCatalogURL
 	newURL := "https://mirror.test/api/models"
 	catalogV1 := `{"data":[{"id":"glm-5.3"}]}`
 	catalogV2 := `{"data":[{"id":"minimax-m3"}]}`

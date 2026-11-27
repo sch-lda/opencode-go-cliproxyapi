@@ -75,6 +75,10 @@ func (m *Manager) resolveExecution(req executorRequest) (*resolvedExecution, []b
 			StatusCode: http.StatusNotFound,
 		})
 	}
+	rec, found = rec.ForClient(req.SourceFormat, cfg.Protocols)
+	if !found {
+		return nil, classEnvelope(shared.UnsupportedFormat(req.SourceFormat, "selected OpenCode Go model"))
+	}
 	return &resolvedExecution{cfg: cfg, rec: rec, key: key, tools: *shared.NewResponseTools()}, nil
 }
 
@@ -98,22 +102,17 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 	debugTrace("executor session mode=%s source_format=%s x_opencode_session=%s fallback=%t", "non-stream", req.SourceFormat, sessionID, sessionID == emptyOpenCodeSessionID)
-	upstreamBody, eErr := buildUpstreamRequest(res.rec.Protocol, res.rec.UpstreamID, req.SourceFormat, req.OriginalRequest, res.rec.Thinking, &res.tools)
+	upstream, eErr := res.upstreamRequest(req, sessionID, false)
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+	url := upstream.URL
 	debugTrace("executor resolved public_model=%s upstream_model=%s route=%s url=%s key_count=%d", req.Model, res.rec.UpstreamID, res.rec.Protocol, url, len(res.cfg.APIKeys))
-	debugTrace("executor sending non-stream url=%s body_len=%d", url, len(upstreamBody))
+	debugTrace("executor sending non-stream url=%s body_len=%d", url, len(upstream.Body))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
 	defer cancel()
-	resp, err := m.bridge.Do(ctx, pluginapi.HTTPRequest{
-		Method:  http.MethodPost,
-		URL:     url,
-		Headers: upstreamAuthHeaders(res.rec.Protocol, res.key, sessionID),
-		Body:    upstreamBody,
-	})
+	resp, err := m.bridge.Do(ctx, upstream)
 	if err != nil {
 		debugTrace("executor non-stream network error: %v", err)
 		return classEnvelope(errclass.FromNetwork(err)), nil
@@ -282,6 +281,26 @@ func deriveOpenCodeSessionID(sourceFormat string, originalRequest []byte) (strin
 				return "", eErr
 			}
 		}
+	case "gemini", "interactions":
+		// Prefer the initial native user input so repeated turns can retain
+		// affinity even without a session identity from CPA.
+		var req struct {
+			Contents []struct {
+				Role  string          `json:"role"`
+				Parts json.RawMessage `json:"parts"`
+			} `json:"contents"`
+			Input json.RawMessage `json:"input"`
+		}
+		if err := json.Unmarshal(originalRequest, &req); err != nil {
+			return "", errclass.Translation("malformed Gemini request JSON")
+		}
+		content.Write(req.Input)
+		for _, turn := range req.Contents {
+			if turn.Role == "" || turn.Role == "user" {
+				content.Write(turn.Parts)
+				break
+			}
+		}
 	default:
 		return "", shared.UnsupportedFormat(sourceFormat, "OpenCode Go session derivation")
 	}
@@ -302,6 +321,8 @@ func convertNonStream(route catalog.Route, sourceFormat string, status int, body
 		return messages.ConvertNonStreamResponse(sourceFormat, status, body, tools...)
 	case catalog.RouteResponses:
 		return responses.ConvertNonStreamResponse(sourceFormat, status, body, tools...)
+	case catalog.RouteGenerateContent, catalog.RouteInteractions:
+		return body, nil
 	}
 	return nil, errclass.Translation("unsupported route")
 }
@@ -333,6 +354,8 @@ func newStreamConverter(route catalog.Route, sourceFormat string, tools ...*shar
 		return messages.NewStreamConverter(sourceFormat, tools...)
 	case catalog.RouteResponses:
 		return responses.NewStreamConverter(sourceFormat, tools...)
+	case catalog.RouteGenerateContent, catalog.RouteInteractions:
+		return &googleStream{framer: shared.NewSSEFramer(route == catalog.RouteInteractions), interactions: route == catalog.RouteInteractions}
 	}
 	return chatcompletions.NewStreamConverter(sourceFormat, tools...)
 }
@@ -365,21 +388,15 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 	debugTrace("executor session mode=%s source_format=%s x_opencode_session=%s fallback=%t", "stream", req.SourceFormat, sessionID, sessionID == emptyOpenCodeSessionID)
-	upstreamBody, eErr := buildUpstreamRequest(res.rec.Protocol, res.rec.UpstreamID, req.SourceFormat, req.OriginalRequest, res.rec.Thinking, &res.tools)
+	upstream, eErr := res.upstreamRequest(req, sessionID, true)
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
-	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))
+	debugTrace("executor sending stream url=%s body_len=%d", upstream.URL, len(upstream.Body))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
 	defer cancel()
-	st, _, id, err := m.bridge.DoStream(ctx, pluginapi.HTTPRequest{
-		Method:  http.MethodPost,
-		URL:     url,
-		Headers: upstreamAuthHeaders(res.rec.Protocol, res.key, sessionID),
-		Body:    upstreamBody,
-	})
+	st, _, id, err := m.bridge.DoStream(ctx, upstream)
 	debugTrace("executor stream DoStream status=%d upstreamID=%s err=%v", st, id, err)
 	if err != nil {
 		return classEnvelope(errclass.FromNetwork(err)), nil
